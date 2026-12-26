@@ -5,10 +5,10 @@ from PIL import Image
 from google import genai
 from google.genai import types
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-CHANNEL_ID = os.environ["CHANNEL_ID"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+CHANNEL_ID = os.environ["CHANNEL_ID"].strip()
+ADMIN_ID = int(os.environ["ADMIN_ID"].strip())
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -97,7 +97,7 @@ def process_product_request(chat_id: int, text: str, photo_file_ids: list[str]):
 
         if photo_file_ids:
             # 1-رەسىمنى (كومپيۇتېر رەسىمىنى) ئېلان رەسىمى قىلىپ ئەۋەتىش
-            requests.post(
+            res = requests.post(
                 f"{TG_API}/sendPhoto",
                 json={
                     "chat_id": chat_id,
@@ -106,9 +106,9 @@ def process_product_request(chat_id: int, text: str, photo_file_ids: list[str]):
                     "reply_markup": keyboard,
                 },
                 timeout=20,
-            )
+            ).json()
         else:
-            requests.post(
+            res = requests.post(
                 f"{TG_API}/sendMessage",
                 json={
                     "chat_id": chat_id,
@@ -116,8 +116,12 @@ def process_product_request(chat_id: int, text: str, photo_file_ids: list[str]):
                     "reply_markup": keyboard,
                 },
                 timeout=20,
-            )
+            ).json()
+
+        if not res.get("ok"):
+            print("❌ ئېلاننى بوتقا قايتۇرۇشتا خاتالىق كۆرۈلدى:", res)
     except Exception as e:
+        print("❌ خاتالىق:", e)
         requests.post(
             f"{TG_API}/sendMessage",
             json={"chat_id": chat_id, "text": f"❌ خاتالىق كۆرۈلدى: {e}"},
@@ -159,7 +163,13 @@ def handle_callback(cb: dict):
                 timeout=20,
             ).json()
 
-        reply = "🚀 ئېلان قانالغا مۇۋەپپەقىيەتلىك يوللاندى!" if res.get("ok") else f"❌ خاتالىق: {res.get('description')}"
+        if res.get("ok"):
+            reply = "🚀 ئېلان قانالغا مۇۋەپپەقىيەتلىك يوللاندى!"
+            print("🚀 قانالغا يوللاندى!")
+        else:
+            reply = f"❌ قانالغا يوللاشتا خاتالىق كۆرۈلدى: {res.get('description')}"
+            print("❌ قانالغا يوللاش خاتالىقى:", res)
+
         requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": reply}, timeout=15)
 
     elif data == "cancel":
@@ -172,15 +182,19 @@ def handle_callback(cb: dict):
 
 def main():
     res = requests.get(f"{TG_API}/getUpdates", params={"timeout": 5}, timeout=20).json()
-    updates = res.get("result", [])
+    if not res.get("ok"):
+        print("❌ Telegram API خاتالىقى:", res)
+        return
 
+    updates = res.get("result", [])
     if not updates:
         print("يېڭى ئۇچۇر يوق.")
         return
 
     last_update_id = None
-    media_groups = {}
-    single_messages = []
+    admin_chat_id = None
+    all_photos = []
+    all_texts = []
 
     for update in updates:
         last_update_id = update["update_id"]
@@ -190,49 +204,39 @@ def main():
             continue
 
         msg = update.get("message")
-        if not msg or msg.get("from", {}).get("id") != ADMIN_ID:
+        if not msg:
             continue
 
-        text = msg.get("caption") or msg.get("text") or ""
-        if text.strip() == "/start":
+        sender_id = msg.get("from", {}).get("id")
+        if sender_id != ADMIN_ID:
+            print(f"⚠️ باشقا ئىشلەتكۈچىدىن ئۇچۇر كەلدى (ID: {sender_id})، ADMIN_ID بىلەن ماس كەلمىدى.")
+            continue
+
+        admin_chat_id = msg["chat"]["id"]
+        text = (msg.get("caption") or msg.get("text") or "").strip()
+
+        if text == "/start":
             requests.post(
                 f"{TG_API}/sendMessage",
-                json={
-                    "chat_id": msg["chat"]["id"],
-                    "text": "سالام! كومپيۇتېر رەسىمى (1-رەسىم) ۋە سەپلىمە رەسىمىنى (2-رەسىم) بىللە تاللاپ، باھاسىنى يېزىپ يوللاڭ.",
-                },
+                json={"chat_id": admin_chat_id, "text": "سالام! كومپيۇتېر رەسىمى، سەپلىمە رەسىمى ۋە باھاسىنى يوللاڭ."},
                 timeout=15,
             )
             continue
 
-        mg_id = msg.get("media_group_id")
-        photo_id = msg["photo"][-1]["file_id"] if "photo" in msg else None
+        if "photo" in msg:
+            all_photos.append(msg["photo"][-1]["file_id"])
+        if text:
+            all_texts.append(text)
 
-        if mg_id:
-            if mg_id not in media_groups:
-                media_groups[mg_id] = {"chat_id": msg["chat"]["id"], "text": "", "photos": []}
-            if photo_id:
-                media_groups[mg_id]["photos"].append(photo_id)
-            if text:
-                media_groups[mg_id]["text"] += (" " + text)
-        elif photo_id or text:
-            single_messages.append({
-                "chat_id": msg["chat"]["id"],
-                "text": text,
-                "photos": [photo_id] if photo_id else [],
-            })
-
-    # بىللە يوللانغان رەسىملەرنى (Album) بىر تەرەپ قىلىش
-    for group in media_groups.values():
-        process_product_request(group["chat_id"], group["text"].strip(), group["photos"])
-
-    # يەككە يوللانغان ئۇچۇرلارنى بىر تەرەپ قىلىش
-    for item in single_messages:
-        process_product_request(item["chat_id"], item["text"], item["photos"])
+    # بارلىق رەسىم ۋە تېكىستلەرنى بىرلەشتۈرۈپ بىرلا ئېلان تەييارلاش
+    if admin_chat_id and (all_photos or all_texts):
+        combined_text = "\n".join(all_texts)
+        print(f"📦 {len(all_photos)} رەسىم ۋە تېكىست بىرلەشتۈرۈلۈپ ئېلان تەييارلىنىۋاتىدۇ...")
+        process_product_request(admin_chat_id, combined_text, all_photos)
 
     if last_update_id is not None:
         requests.get(f"{TG_API}/getUpdates", params={"offset": last_update_id + 1}, timeout=15)
-        print(f"{len(updates)} دانە ئۇچۇر بىر تەرەپ قىلىندى.")
+        print(f"✅ جەمئىي {len(updates)} ئۇچۇر بىر تەرەپ قىلىندى.")
 
 
 if __name__ == "__main__":
